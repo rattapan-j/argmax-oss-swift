@@ -2,7 +2,18 @@ import Foundation
 import AVFoundation
 import AVKit
 import UIKit
+import Darwin
 import WhisperKit
+
+private final class PiPHostView: UIView {
+    override class var layerClass: AnyClass {
+        AVSampleBufferDisplayLayer.self
+    }
+
+    var displayLayer: AVSampleBufferDisplayLayer {
+        layer as! AVSampleBufferDisplayLayer
+    }
+}
 
 @MainActor
 final class SystemAudioPiPManager: NSObject, ObservableObject {
@@ -11,16 +22,26 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
     @Published var liveSubtitle: String = "พร้อมรับเสียงซับไทย..."
     @Published var isRunning: Bool = false
 
-    private let appGroupID = "group.com.argmaxinc.WhisperAX"
-    private var readOffset: UInt64 = 0
+    private let udpPort: UInt16 = 49215
+    private var udpSocket: Int32 = -1
+    private var udpReadSource: DispatchSourceRead?
+    private let udpQueue = DispatchQueue(label: "com.argmaxinc.WhisperAX.udpAudio", qos: .userInteractive)
+
+    private let audioLock = NSLock()
+    private var incomingSamples: [Float] = []
+
     private var pollTimer: Timer?
     private var heartbeatTimer: Timer?
     private var whisperKit: WhisperKit?
     private var rollingSamples: [Float] = []
     private var isTranscribing = false
 
+    private var silentEngine: AVAudioEngine?
+    private var silentPlayer: AVAudioPlayerNode?
+
     private var pipController: AVPictureInPictureController?
-    private let sampleBufferLayer = AVSampleBufferDisplayLayer()
+    private var pipPossibleObservation: NSKeyValueObservation?
+    private weak var pipHostView: PiPHostView?
     private weak var floatingButton: UIButton?
 
     private override init() {
@@ -45,6 +66,14 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
             return
         }
 
+        let hostView = PiPHostView(frame: CGRect(x: window.bounds.width - 142, y: 92, width: 126, height: 34))
+        hostView.autoresizingMask = [.flexibleLeftMargin, .flexibleBottomMargin]
+        hostView.backgroundColor = .clear
+        hostView.alpha = 0.05
+        hostView.isUserInteractionEnabled = false
+        window.addSubview(hostView)
+        self.pipHostView = hostView
+
         let btn = UIButton(type: .system)
         btn.setTitle("Live Sub (PiP)", for: .normal)
         btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
@@ -54,12 +83,11 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
         btn.frame = CGRect(x: window.bounds.width - 142, y: 54, width: 126, height: 32)
         btn.autoresizingMask = [.flexibleLeftMargin, .flexibleBottomMargin]
         btn.addTarget(self, action: #selector(togglePiPMode), for: .touchUpInside)
-
-        sampleBufferLayer.frame = CGRect(x: window.bounds.width - 142, y: 90, width: 126, height: 34)
-        sampleBufferLayer.opacity = 0.01
-        window.layer.addSublayer(sampleBufferLayer)
         window.addSubview(btn)
         self.floatingButton = btn
+
+        setupPiP()
+        enqueueTextFrame("พร้อมรับเสียงซับไทย...")
     }
 
     @objc private func togglePiPMode() {
@@ -71,6 +99,7 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
     }
 
     func start() async {
+        installFloatingButton()
         floatingButton?.setTitle("กำลังโหลด...", for: .normal)
 
         if whisperKit == nil {
@@ -92,15 +121,23 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
         }
 
         isRunning = true
+        liveSubtitle = "พร้อมรับเสียงซับไทย..."
         floatingButton?.setTitle("หยุดซับลอย", for: .normal)
         floatingButton?.backgroundColor = UIColor.systemRed.withAlphaComponent(0.9)
 
-        setupAudioSession()
+        setupAudioSessionAndKeepAlive()
+        startUDPReceiver()
         setupPiP()
-        enqueueTextFrame("พร้อมรับเสียงซับไทย...")
+        enqueueTextFrame(liveSubtitle)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.pipController?.startPictureInPicture()
+        if let pip = pipController {
+            if pip.isPictureInPicturePossible {
+                pip.startPictureInPicture()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    self?.pipController?.startPictureInPicture()
+                }
+            }
         }
 
         pollTimer?.invalidate()
@@ -122,10 +159,92 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
         pollTimer = nil
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
+        stopUDPReceiver()
+        stopAudioKeepAlive()
+
+        audioLock.lock()
+        incomingSamples.removeAll()
+        audioLock.unlock()
+        rollingSamples.removeAll()
+
         isRunning = false
-        pipController?.stopPictureInPicture()
+        if pipController?.isPictureInPictureActive == true {
+            pipController?.stopPictureInPicture()
+        }
         floatingButton?.setTitle("Live Sub (PiP)", for: .normal)
         floatingButton?.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.92)
+    }
+
+    private func startUDPReceiver() {
+        stopUDPReceiver()
+
+        let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard sock >= 0 else { return }
+
+        var reuse: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = fcntl(sock, F_GETFL, 0)
+        _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = udpPort.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                bind(sock, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        guard bindResult == 0 else {
+            close(sock)
+            return
+        }
+
+        self.udpSocket = sock
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: udpQueue)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            var buffer = [UInt8](repeating: 0, count: 16384)
+            while true {
+                let bytesRead = recv(sock, &buffer, buffer.count, 0)
+                if bytesRead <= 0 { break }
+                let floatCount = bytesRead / MemoryLayout<Float>.size
+                if floatCount > 0 {
+                    let receivedFloats = buffer.withUnsafeBytes { rawPtr -> [Float] in
+                        let typed = rawPtr.bindMemory(to: Float.self)
+                        return Array(typed.prefix(floatCount))
+                    }
+                    self.audioLock.lock()
+                    self.incomingSamples.append(contentsOf: receivedFloats)
+                    if self.incomingSamples.count > 160000 {
+                        self.incomingSamples.removeFirst(self.incomingSamples.count - 160000)
+                    }
+                    self.audioLock.unlock()
+                }
+            }
+        }
+        source.setCancelHandler {
+            close(sock)
+        }
+        source.resume()
+        self.udpReadSource = source
+    }
+
+    private func stopUDPReceiver() {
+        if let source = udpReadSource {
+            udpReadSource = nil
+            udpSocket = -1
+            source.cancel()
+        } else if udpSocket >= 0 {
+            close(udpSocket)
+            udpSocket = -1
+        }
     }
 
     private func findDownloadedModelFolder() -> String? {
@@ -142,45 +261,70 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
         return nil
     }
 
-    private func setupAudioSession() {
+    private func setupAudioSessionAndKeepAlive() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setActive(true)
+
+        if silentEngine == nil {
+            let engine = AVAudioEngine()
+            let player = AVAudioPlayerNode()
+            engine.attach(player)
+
+            if let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
+               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600) {
+                buffer.frameLength = 1600
+                engine.connect(player, to: engine.mainMixerNode, format: format)
+                engine.mainMixerNode.outputVolume = 0.0
+                try? engine.start()
+                player.scheduleBuffer(buffer, at: nil, options: .loops)
+                player.play()
+                self.silentEngine = engine
+                self.silentPlayer = player
+            }
+        } else if silentEngine?.isRunning == false {
+            try? silentEngine?.start()
+            silentPlayer?.play()
+        }
+    }
+
+    private func stopAudioKeepAlive() {
+        silentPlayer?.stop()
+        silentEngine?.stop()
+        silentPlayer = nil
+        silentEngine = nil
     }
 
     private func setupPiP() {
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported(),
+              let hostView = pipHostView else { return }
+
         if pipController == nil {
             let contentSource = AVPictureInPictureController.ContentSource(
-                sampleBufferDisplayLayer: sampleBufferLayer,
+                sampleBufferDisplayLayer: hostView.displayLayer,
                 playbackDelegate: self
             )
-            pipController = AVPictureInPictureController(contentSource: contentSource)
-            pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+            let controller = AVPictureInPictureController(contentSource: contentSource)
+            controller.delegate = self
+            controller.canStartPictureInPictureAutomaticallyFromInline = true
+
+            pipPossibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] pip, change in
+                Task { @MainActor in
+                    guard let self, self.isRunning, change.newValue == true, !pip.isPictureInPictureActive else { return }
+                    pip.startPictureInPicture()
+                }
+            }
+            self.pipController = controller
         }
     }
 
     private func pollNewAudio() {
-        guard let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) else { return }
-        let fileURL = containerURL.appendingPathComponent("system_audio.pcm")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-              let fileSize = attrs[.size] as? UInt64 else { return }
+        audioLock.lock()
+        let newFloats = incomingSamples
+        incomingSamples.removeAll(keepingCapacity: true)
+        audioLock.unlock()
 
-        if fileSize < readOffset {
-            readOffset = 0
-        }
-        let bytesAvailable = fileSize - readOffset
-        guard bytesAvailable >= 16000 * 4 else { return }
-
-        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return }
-        try? handle.seek(toOffset: readOffset)
-        let data = handle.readData(ofLength: Int(bytesAvailable))
-        try? handle.close()
-        readOffset += UInt64(data.count)
-
-        let newFloats = data.withUnsafeBytes { rawBuffer -> [Float] in
-            Array(rawBuffer.bindMemory(to: Float.self))
-        }
+        guard !newFloats.isEmpty else { return }
 
         rollingSamples.append(contentsOf: newFloats)
         if rollingSamples.count > 96000 {
@@ -192,6 +336,12 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
 
     private func runTranscription() {
         guard !isTranscribing, let kit = whisperKit, rollingSamples.count >= 24000 else { return }
+
+        let recentSlice = rollingSamples.suffix(24000)
+        let sumSquares = recentSlice.reduce(Float(0)) { $0 + ($1 * $1) }
+        let rms = sqrt(sumSquares / Float(recentSlice.count))
+        guard rms > 0.002 else { return }
+
         isTranscribing = true
         let samplesSnapshot = rollingSamples
 
@@ -200,6 +350,8 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
             var options = DecodingOptions()
             options.language = "th"
             options.task = .transcribe
+            options.withoutTimestamps = true
+            options.suppressBlank = true
             if let results = try? await kit.transcribe(audioArray: samplesSnapshot, decodeOptions: options),
                let text = results.first?.text.trimmingCharacters(in: .whitespacesAndNewlines),
                !text.isEmpty {
@@ -210,6 +362,8 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
     }
 
     private func enqueueTextFrame(_ text: String) {
+        guard let displayLayer = pipHostView?.displayLayer else { return }
+
         let width = 480
         let height = 130
         let attrs: [String: Any] = [
@@ -289,10 +443,26 @@ final class SystemAudioPiPManager: NSObject, ObservableObject {
         )
 
         if let sb = sampleBuffer {
-            if sampleBufferLayer.status == .failed {
-                sampleBufferLayer.flush()
+            if displayLayer.status == .failed {
+                displayLayer.flush()
             }
-            sampleBufferLayer.enqueue(sb)
+            displayLayer.enqueue(sb)
+        }
+    }
+}
+
+extension SystemAudioPiPManager: AVPictureInPictureControllerDelegate {
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            if self.isRunning {
+                self.stop()
+            }
+        }
+    }
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        Task { @MainActor in
+            self.floatingButton?.setTitle("PiP Error", for: .normal)
         }
     }
 }
