@@ -22,6 +22,45 @@ jobs:
             /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST" 2>/dev/null || true
           fi
 
+            - name: Fix BroadcastExtension Product Name
+            run: |
+              python3 - << 'EOF'
+              import glob, re
+    
+              for path in glob.glob("**/project.pbxproj", recursive=True):
+                  with open(path, "r", encoding="utf-8") as f:
+                      text = f.read()
+    
+                  for m_target in re.finditer(r'isa\s*=\s*PBXNativeTarget;.*?\n\s*\};', text, re.DOTALL):
+                      t_block = m_target.group(0)
+                      if not re.search(r'name\s*=\s*"?BroadcastExtension"?;', t_block):
+                          continue
+                      m_cfg = re.search(r'buildConfigurationList\s*=\s*([A-Za-z0-9_]+)', t_block)
+                      if not m_cfg:
+                          continue
+                      cfg_list_id = m_cfg.group(1)
+                      m_list = re.search(rf'{cfg_list_id}\b.*?buildConfigurations\s*=\s*\((.*?)\);', text, re.DOTALL)
+                      if not m_list:
+                          continue
+                      clean_list = re.sub(r'/\*.*?\*/', '', m_list.group(1))
+                      for cid in re.findall(r'([A-Za-z0-9_]+)', clean_list):
+                          def patch_cfg(match):
+                              block = match.group(0)
+                              block = re.sub(r'\n\s*PRODUCT_NAME\s*=.*?;', '', block)
+                              return block.replace('buildSettings = {', 'buildSettings = {\n\t\t\t\tPRODUCT_NAME = BroadcastExtension;', 1)
+                          text = re.sub(
+                              rf'{cid}\b.*?isa\s*=\s*XCBuildConfiguration;.*?buildSettings\s*=\s*\{{.*?\n\s*\}};',
+                              patch_cfg,
+                              text,
+                              count=1,
+                              flags=re.DOTALL,
+                          )
+    
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(text)
+                  print("Patched:", path)
+                  EOF
+
       - name: Build Unsigned XCArchive
         run: |
           xcodebuild -project Examples/WhisperAX/WhisperAX.xcodeproj \
