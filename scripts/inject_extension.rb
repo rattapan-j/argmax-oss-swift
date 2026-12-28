@@ -13,7 +13,14 @@ pip_ref = app_group.new_file('SystemAudioPiPManager.swift')
 main_target.source_build_phase.add_file_reference(pip_ref)
 
 ext_target = project.new_target(:app_extension, 'BroadcastExtension', :ios, '17.0')
+ext_target.product_name = 'BroadcastExtension'
+if ext_target.product_reference
+  ext_target.product_reference.name = 'BroadcastExtension.appex'
+  ext_target.product_reference.path = 'BroadcastExtension.appex'
+end
+
 ext_target.build_configurations.each do |config|
+  config.build_settings['PRODUCT_NAME'] = 'BroadcastExtension'
   config.build_settings['PRODUCT_BUNDLE_IDENTIFIER'] = "#{bundle_id}.BroadcastExtension"
   config.build_settings['INFOPLIST_FILE'] = 'BroadcastExtension/Info.plist'
   config.build_settings['CODE_SIGN_ENTITLEMENTS'] = 'BroadcastExtension/BroadcastExtension.entitlements'
@@ -21,6 +28,7 @@ ext_target.build_configurations.each do |config|
   config.build_settings['TARGETED_DEVICE_FAMILY'] = '1,2'
   config.build_settings['GENERATE_INFOPLIST_FILE'] = 'NO'
   config.build_settings['SKIP_INSTALL'] = 'YES'
+  config.build_settings['APPLICATION_EXTENSION_API_ONLY'] = 'YES'
 end
 
 ext_group = project.main_group.new_group('BroadcastExtension', 'BroadcastExtension')
